@@ -1,0 +1,23 @@
+[
+  {
+    "weights": "runs/behavior_temporal_v3/weights/best.pt",
+    "kind": "classify",
+    "imgsz": 448,
+    "names": {
+      "0": "fight",
+      "1": "harass",
+      "2": "none"
+    },
+    "inputs": [
+      "images"
+    ],
+    "outputs": {
+      "output0": [
+        1,
+        3
+      ]
+    },
+    "onnx": "export/behavior_temporal.onnx",
+    "id": "behavior_temporal"
+  }
+]

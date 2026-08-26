@@ -1,0 +1,28 @@
+# 大体积原始/中间数据（获取方式见 DATA.md）
+data/raw/
+data/transfer/
+data/public/
+data/videos/
+data/labeled/
+data/cls_behavior_v2/
+data/pretrained/
+# runs 只保留权重与曲线
+runs/**/train_batch*.jpg
+runs/**/val_batch*.jpg
+runs/**/weights/last.pt
+runs/**/*.cache
+# export 去掉上一代大 ONNX
+export/det_v1_s.onnx
+# release 只进打好的包，不进展开目录
+release/crayfish-fight-v0.1.0/
+release/crayfish-fight-v0.1.1/
+release/crayfish-fight-v0.1.2/
+release/crayfish-fight-v0.1.0.tar.gz
+# 体积大的批量审计可视化（代表图已在 docs/story_assets/）
+docs/vis/box_audit/
+docs/vis/box_clean/
+docs/vis/batch2_labeled/
+docs/vis/site_v6/
+docs/vis/site_full_samples/
+docs/vis/sideview_v1/
+.DS_Store

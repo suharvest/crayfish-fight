@@ -1,4 +1,4 @@
-# crayfish-fight v0.1.1 部署文档
+# crayfish-fight v0.1.2 部署文档
 
 给会 ssh/adb 的工程师看的独立部署文档。不依赖任何其他仓库上下文，本文档假设你没见过这个项目。
 
@@ -10,13 +10,14 @@
 
 **功能**：逐帧检测水槽里的每只螯虾、投票判定性别，对**持续靠近的虾对**在交互 ROI 上分类 `fight`（打斗）/ `harass`（骚扰）行为。只上报事件（视频不落盘出场，除采集样本外），并按配额落盘触发图片用于再训练。
 
-**3 个模型**（三级漏斗，检测每帧跑、性别只在新目标前 10 帧跑、行为分类只在触发帧跑）：
+**4 个模型**（四级漏斗，检测每帧跑、性别只在新目标前 10 帧跑、单帧行为分类只在触发帧跑、8 帧时序分类只在单帧分类命中后按 `temporal_stride`/`temporal_budget` 节流跑）：
 
 | id | 任务 | 输入 | 类别 |
 |---|---|---|---|
 | `crayfish_det` | 检测 | 640×640×3 uint8 | `crayfish`（单类） |
 | `sex_cls` | 分类 | 128×128×3 uint8 | `female`(0) / `male`(1) |
 | `behavior_cls` | 分类 | 224×224×3 uint8 | `fight`(0) / `harass`(1) / `none`(2) |
+| `behavior_temporal` | 分类 | 448×448×3 uint8（8 帧拼图） | `fight`(0) / `harass`(1) / `none`(2) |
 
 **事件语义**（状态机，不刷屏）：
 
@@ -28,6 +29,38 @@
   - 持续中的打斗**不会每帧重复上报**，只在开始/切换/结束三个时间点各出现一次。
 
 输出走 WS `127.0.0.1:8124`，schema 见 `crayfish-fight/manifest.json` 的 `output.fields`。
+
+---
+
+## 0.1 v0.1.2 变更记录
+
+### 检测器升级
+
+`crayfish_det`（`models/det_v1_n_rawhead_int8.rknn`，manifest 文件名不变）换成 `det_v2_n`。
+
+- 现场域验证集指标：mAP50 0.950 / P 0.914 / R 0.880。
+- 训练数据新增 15% 失焦模糊增广；虚焦场景下的检出行为从"整缸合成一框"改善为"个体分框"。
+- 训练数据构成：清理后的公开集 + 两批现场 v8 标注。
+- `sex_cls` / `behavior_cls` 未变。fp16 版本（`det_v2_n_fp16.rknn`）放 `extras/fp16/`，不进 core 包，与 v0.1.1 做法一致。
+
+### 新增：8 帧时序行为确认（`behavior_temporal`）
+
+新增 `behavior_temporal` 模型，用于在单帧 `behavior_cls` 命中 fight/harass 之后，对该虾对做**序列级二次确认**。
+
+- **输入构造**：取该虾对交互 ROI 最近 8 帧，按 2×4 网格拼成一张 448×448 图（等价于把时间维度折叠进空间维度），而不是走 3D 卷积或时序模型结构——推理侧仍是一次普通图像分类调用，NPU 侧不需要额外支持时序算子。
+- **指标**：序列级验证集上异常（fight/harass 合并）召回 **0.95**，精确率 **0.90**。这是"是否存在异常交互"这一二分类口径下的数字，不是 fight 与 harass 互相区分的准确率（互混情况见第 5 节已知限制）。
+- **配置组** `temporal`（`config_schema.temporal`，5 参数，均 `apply:"live"`）：
+
+  | 参数 | 默认 | 含义 |
+  |---|---|---|
+  | `temporal_enabled` | true | 是否启用 8 帧时序分类器 |
+  | `max_pairs` | 6 | 最多同时缓存的待确认虾对数 |
+  | `temporal_stride` | 4 | 同一虾对两次时序推理之间的最小间隔帧数 |
+  | `temporal_budget` | 1 | 每帧最多允许跑几次时序推理（跨所有虾对合计），用于压住 NPU 负载 |
+  | `temporal_min_conf` | 0.5 | 时序分类置信度低于此值时该次推理不计入投票 |
+
+- **模型缺失自动降级**：`models/behavior_temporal_int8.rknn` 若不存在或加载失败，app 不中止启动，`temporal_enabled` 语义上自动降级为不生效——行为事件退回纯单帧 `behavior_cls` 判定，`events[kind=behavior].temporal_verdict` / `temporal_conf` 字段保持 `null`。这是设计内的兼容路径，不是 bug；线上没看到 `temporal_verdict` 有值时先查模型文件是否在位、`device_verify.py` 是否过。
+- **上板时延未实测**：`temporal_budget=1` 意味着最坏情况下每帧固定新增一次 448×448 时序推理，这是恒定负载（不随虾对数量线性增长），但 448² 输入比 `behavior_cls` 的 224² 大 4 倍，在 RV1126B 3 TOPS NPU 上的实际单帧时延**本次发布未在真机测过**，需要按第 2.2 节 `device_verify.py` 之外补一次实测（跑几分钟真实视频流，用 `ps`/自带耗时日志看单帧总处理时间有没有掉帧）才能确认默认参数在目标帧率下够不够。
 
 ---
 
@@ -73,7 +106,7 @@ ls /userdata/sdk/python/recamera_ext /userdata/sdk/lib
 ### 2.1 跑 install.sh（推荐）
 
 ```bash
-cd crayfish-fight-v0.1.1
+cd crayfish-fight-v0.1.2
 ./install.sh <设备IP>
 ```
 
@@ -100,10 +133,11 @@ adb push crayfish-fight /userdata/local/apps/crayfish-fight
 # 把 device_verify.py 推上去
 adb push tools/device_verify.py /userdata/device_verify.py
 
-# 逐个验证 3 个 int8 模型（装进 app 的那 3 个）
+# 逐个验证 4 个 int8 模型（装进 app 的那 4 个）
 adb shell "cd /userdata && /userdata/rknnenv/bin/python3 device_verify.py /userdata/local/apps/crayfish-fight/models/det_v1_n_rawhead_int8.rknn"
 adb shell "cd /userdata && /userdata/rknnenv/bin/python3 device_verify.py /userdata/local/apps/crayfish-fight/models/sex_cls_int8.rknn"
 adb shell "cd /userdata && /userdata/rknnenv/bin/python3 device_verify.py /userdata/local/apps/crayfish-fight/models/behavior_cls_int8.rknn"
+adb shell "cd /userdata && /userdata/rknnenv/bin/python3 device_verify.py /userdata/local/apps/crayfish-fight/models/behavior_temporal_int8.rknn"
 ```
 
 每条命令期望的最后一行输出：
@@ -165,7 +199,7 @@ adb shell "find /userdata/crayfish -type f | head -20"
 | 参数 | 默认 | 含义 | 什么时候调 |
 |---|---|---|---|
 | `conf` | 0.35 | 检测置信度阈值 | 现场域偏移大时先降（宁多勿漏，靠后两级过滤误检） |
-| `iou` | 0.45 | NMS IoU 阈值 | 虾叠压场景框分裂就降 |
+| `iou` | 0.45 | NMS IoU 阈值 | 虾叠压场景框分裂就降；出现低置信重叠框可从 0.40 起试，但过低会把真贴近的两只虾框错并，影响靠近触发——建议先调到 0.40 观察一天再动，不要一步降到 0.30 |
 | `max_animals` | 8 | 每帧最多跟踪的虾数 | 按缸内实际数量设 |
 | `track_max_lost` | 30 | 跟踪丢失容忍帧数 | 太大：长时间遮挡后 id 被接到另一只身上，性别票被污染；太小：一次叠压就换 id，性别要重投 |
 | `sex_vote_frames` | 10 | 每条新 track 跑几帧性别分类 | 加大更稳但更贵 |
@@ -178,6 +212,11 @@ adb shell "find /userdata/crayfish -type f | head -20"
 | `behavior_streak` | 3 | 上报所需连续同判定帧数 | 分类器 top1 仅 0.788，1 帧不算证据，不建议调小 |
 | `behavior_release` | 3 | 释放所需连续未确认帧数（迟滞） | 短暂分开的一次打斗算一次，不算多次；不建议调小 |
 | `behavior_min_conf` | 0.5 | 行为置信度下限，低于此值该帧不算确认 | 误报多就调高 |
+| `temporal_enabled` | true | 是否启用 8 帧时序确认 | 模型缺失/加载失败时语义自动降级为不生效，无需手动关 |
+| `max_pairs` | 6 | 最多同时缓存待确认的虾对数 | 缸内虾对多、误报多时可调大；受限于内存与逐帧遍历耗时 |
+| `temporal_stride` | 4 | 同一虾对两次时序推理的最小间隔帧数 | 调小更快确认但更贵 |
+| `temporal_budget` | 1 | 每帧最多允许跑几次时序推理（跨所有虾对） | **上板前必测**：默认值是否够用取决于实测的 448² 单帧时延，见 §0.1 |
+| `temporal_min_conf` | 0.5 | 时序分类置信度低于此值该次推理不计入投票 | 误报多可调高 |
 | `capture_enabled` | true | 是否保存触发样本 | 不需要再训练数据可关 |
 | `capture_mode` | trigger | 采集策略：`trigger`=所有触发都采（标注原因）；`alarm_gated`=只采 alarm/suspect | 见下方"采集策略"说明 |
 | `suspect_conf` | 0.30 | `capture_reason=suspect` 判定阈值：状态机未确认但本帧原始判定 fight/harass 且置信度 ≥ 此值 | 想让 suspect 更严格就调高 |
@@ -217,11 +256,12 @@ adb shell "find /userdata/crayfish -type f | head -20"
 
 ## 5. 已知限制
 
-1. **叠压场景检测框分裂**：`harass`（一只骑在另一只背上）是检测器最难的构图，容易把两只合成一框或切成两框。合成一框时该对根本进不了"靠近触发"这一级；这类样本只能靠落盘回收后重训检测器解决，不是调参能解决的。
+1. **叠压场景检测框分裂**：`harass`（一只骑在另一只背上）是检测器最难的构图，容易把两只合成一框或切成两框。合成一框时该对根本进不了"靠近触发"这一级；这类样本只能靠落盘回收后重训检测器解决，不是调参能解决的。v0.1.2 的 `det_v2_n` 改善了虚焦场景下的整缸合并问题（15% 失焦模糊增广），但**严重虚焦下贴近多只仍可能并框**，治本办法是调整镜头对焦，不是模型或调参能完全解决的。
 2. **行为分类器是小样本基线，`fight` 类样本少**：top1 准确率 0.788 来自小样本混合域验证集，不是现场验收数字。`fight` / `harass` 容易混淆，侧拍透视重叠也容易被误判成 `harass`。**当前建议把 `fight` + `harass` 合并当作"需要关注"的报警看待，不单独依赖标签区分严重程度**，直到有现场数据重训。
 3. **性别只投一次**：`sex_vote_frames`（默认 10）帧后 settle，之后不再更新。若一条 track 前 10 帧恰好都是背对镜头，这只虾整段都会是 `unknown`（或错判）。track 断掉重新生成新 id 会重新投票。`sex_min_conf` 默认 0.65，可调，侧视角下建议保持较高阈值、宁可判 `unknown`。
-4. **rknn 产物未经过真机验证**：本包的 3 个 int8 模型是在开发机上转换生成，转换完成时目标设备离线，从未做过设备端 `load_rknn`/`init_runtime` 验证。**这是本文档第 2.2 步存在的原因，不可跳过**。
+4. **rknn 产物未经过真机验证**：本包的 4 个 int8 模型（含新增 `behavior_temporal`）是在开发机上转换生成，转换完成时目标设备离线，从未做过设备端 `load_rknn`/`init_runtime` 验证。**这是本文档第 2.2 步存在的原因，不可跳过**。`behavior_temporal` 的 448² 输入单帧时延同样未在真机测过，见 §0.1。
 5. **落盘的"整帧"不是原始分辨率**：整帧是按 `capture_full_frame_px`（默认 1280）取的全 FOV 方图，边缘可能有灰边填充，不是相机原生分辨率。
+6. **fight / harass 细类仍会互混，8 帧时序也不解决这一点**：`behavior_temporal` 的 0.95/0.90 是"异常（fight+harass 合并）vs none"这一二分类口径下的序列级指标，不是 fight 与 harass 两个细类互相区分的准确率。侧拍透视重叠等场景下 fight 与 harass 仍容易被互判。报警口径与第 2 条一致：**把 fight + harass 当作合并的"异常/需要关注"事件看待，不单独依赖标签区分严重程度**，`events[kind=behavior].label` 与 `temporal_verdict` 的细类标签仅供参考，不作为报警分级依据。
 
 ---
 

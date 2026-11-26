@@ -1,109 +1,160 @@
-# crayfish-fight — 螯虾打斗行为识别
+# crayfish-fight
 
-侧拍水槽场景下，用 reCamera Pro（RV1126B，3 TOPS NPU）端侧跑通"检测 → 跟踪 → 靠近触发 → 行为判定"的螯虾打斗/骚扰事件识别，视频不出场，只回传事件截图与元数据。
+<p align="center">
+  <strong>English</strong> | <a href="README_zh.md">简体中文</a>
+</p>
 
-## 系统架构（设备端 4 级流水线）
+<p align="center">
+  <img src="https://img.shields.io/badge/Device-reCamera%20Pro%20(RV1126B)-0078D4" alt="Device: reCamera Pro">
+  <img src="https://img.shields.io/badge/Models-YOLO11%20%C2%B7%20RKNN%20int8-10B981" alt="Models: YOLO11 RKNN int8">
+  <img src="https://img.shields.io/badge/Release-v0.1.2%20(7.0%20MB)-F59E0B" alt="Release v0.1.2">
+  <img src="https://img.shields.io/badge/Code-Apache%202.0-blue" alt="Code License: Apache-2.0">
+  <img src="https://img.shields.io/badge/Weights%20%26%20Imagery-CC%20BY--NC%204.0-lightgrey" alt="Weights License: CC BY-NC 4.0">
+</p>
 
+**A local crayfish classification and behavior prediction model that runs directly on an edge camera ([reCamera Pro](https://www.seeedstudio.com/)) — detecting each crayfish, identifying its sex, and predicting fighting or harassment events on-device with no cloud server required.**
+
+| On-Device Detection (`0.950 mAP50`) | Sex & Fight Pair Prediction | 8-Frame Motion Input (`0.95 recall`) |
+| :---: | :---: | :---: |
+| ![On-device crayfish detection](docs/story_assets/09_v2清晰场景检测.jpg) | ![Sex coloring and fight pair box](docs/story_assets/03_VLM标注_性别着色与fight对框.jpg) | ![8-frame ROI collage input](docs/story_assets/06_时序8帧拼图输入.jpg) |
+
+---
+
+## What It Does
+
+Built for side-view aquaculture tanks with redclaw crayfish (*Cherax quadricarinatus*), this project trains lightweight detection and classification models and packages them into a 7.0 MB on-device app:
+
+- **Runs 100% locally on the camera** — All inference runs on the built-in 3 TOPS NPU (Rockchip RV1126B). Raw video never leaves the device; only structured alerts, metadata, and event snapshots are emitted.
+- **Direct behavior prediction** — Continuously tracks each crayfish, watches pairs that stay close together, and predicts aggressive interactions (`fight` / `harass`) using both a fast single-frame classifier and an 8-frame motion classifier.
+- **Per-animal sex classification** — Identifies `male` / `female` (or `unknown` when uncertain) by voting across the first few frames of each newly tracked crayfish.
+- **Ready-to-deploy package + retraining loop** — Ships with pre-converted int8 RKNN models in [`release/`](release/) and automatically saves quota-limited trigger snapshots on-device for future model retraining.
+
+---
+
+## Quick Start (Deploy to reCamera Pro)
+
+Download or clone this repository, extract the latest release package (`v0.1.2`, 7.0 MB, contains all 4 int8 RKNN models + app code + verification script), and push it to your reCamera Pro over ADB:
+
+```bash
+tar -xzf release/crayfish-fight-v0.1.2-core.tar.gz
+cd crayfish-fight-v0.1.2
+./install.sh <DEVICE_IP>
 ```
-摄像头帧 (1080p, ~10-15fps)
-   │
-   ▼ [级 1] 检测   YOLO11n（单类 crayfish，int8 rknn）→ bbox
-   │                接 ByteTrack 风格 tracker 给 track_id
-   ▼ [级 2] 靠近触发（零成本规则）
-   │                两只虾中心距 < k×体长 或 IoU>0，持续 ≥N 帧 → 触发
-   │                截两框并集 +20% margin 为交互 ROI，同时是数据采集点
-   ▼ [级 3] 单帧粗筛   ROI 分类（fight/harass/none，224² int8），在线快速判定
-   ▼ [级 4] 时序确认   behavior_temporal：事件内 8 帧 ROI 拼图（448² int8）
-                        二次判定，异常事件 recall/precision 显著优于单帧
-   → 事件上报：时间戳、ROI 截图、track_id、行为判定、性别（独立单只 crop 分类器）
+
+Before starting the app, verify that the 4 int8 models load cleanly on your device's `librknnrt`, then start the service:
+
+```bash
+adb push tools/device_verify.py /userdata/device_verify.py
+adb shell "cd /userdata && /userdata/rknnenv/bin/python3 device_verify.py /userdata/local/apps/crayfish-fight/models/det_v1_n_rawhead_int8.rknn"
+adb shell "export PYTHONPATH=/userdata/local:/userdata/sdk/python:\$PYTHONPATH; export LD_LIBRARY_PATH=/oem/usr/lib:\$LD_LIBRARY_PATH; /userdata/rknnenv/bin/python -m kit.run /userdata/local/apps/crayfish-fight"
 ```
 
-性别分类器与检测/行为链路并行，对每只虾的新 track 投票一次（male/female/unknown），不参与触发判定。
+Events stream over WebSocket (`127.0.0.1:8124`), with live OSD boxes on RTSP and trigger snapshots saved to `/userdata/crayfish/`.
+For full prerequisites, all 4 model checks, parameter tuning, and troubleshooting, see [`release/DEPLOY.md`](release/DEPLOY.md) and [`release/README.md`](release/README.md).
 
-## 最终成果
+---
 
-| 模型 | 任务 | 指标 | 说明 |
-|---|---|---|---|
-| `det_v2_n`（yolo11n, 640²） | 虾检测 | **现场域 val mAP50 0.950**（P 0.914 / R 0.880） | 部署选定版本；15% 失焦模糊增广改善虚焦场景分框 |
-| `sex_cls`（yolo11n-cls, 128²） | 性别分类 | **top1 0.820** | male/female + 部署阈值出 unknown |
-| `behavior_cls`（yolo11n-cls, 224²） | 单帧行为粗筛 | 异常二分类 recall 0.675-0.775 / precision 0.816-0.90（多版本，见 PLAN §3.0） | 在线级 3，触发快速判定；fight/harass 细分不稳定，粗筛用 |
-| `behavior_temporal`（448² 8帧拼图） | 时序行为确认 | **异常二分类 recall 0.95 / precision 0.905**（temporal_v3） | 级 4 二次确认，是行为分类主线；fight/harass 互混，报警按合并异常口径处理 |
+## Trained Models & Results
 
-**部署包**：`release/crayfish-fight-v0.1.2-core.tar.gz`，md5 `dc56a2e844fc77a3bedde425e6f446c6`（7.0 MB，含 4 个 int8 rknn + app 代码 + DEPLOY.md，未做真机联调——见遗留事项）。
+All four models are trained on YOLO11n backbones and exported to ONNX (`export/`) and int8 RKNN (`export/rknn/`):
 
-数字来源：`docs/PLAN.md` §3.0 / §3.0b / §3.3，`docs/p6_release.md` §7。
+| Model | Task | Input | Validation Metric | Notes |
+|---|---|---|---|---|
+| `det_v2_n` (`yolo11n`) | Crayfish detection | `640×640` | **Site val mAP50 `0.950`** (P `0.914` / R `0.880`) | Selected for `v0.1.2`; 15% defocus blur augmentation fixes merged boxes in blurry scenes |
+| `sex_cls` (`yolo11n-cls`) | Sex classification | `128×128` | **Top-1 `0.820`** | `male` / `female`, with confidence threshold + multi-frame voting outputting `unknown` |
+| `behavior_cls` (`yolo11n-cls`) | Fast single-frame screening | `224×224` | Binary anomaly recall `0.675–0.775` / precision `0.816–0.90` | Stage 3 online screening when two crayfish stay close |
+| `behavior_temporal` (`yolo11n-cls`) | 8-frame behavior confirmation | `448×448` (2×4 collage) | **Binary anomaly recall `0.95` / precision `0.905`** (`temporal_v3`) | Stage 4 confirmation; merges `fight` + `harass` as abnormal interaction alerts |
 
-## 目录导览
+- **Latest release bundle**: [`release/crayfish-fight-v0.1.2-core.tar.gz`](release/crayfish-fight-v0.1.2-core.tar.gz) (`7.0 MB`, MD5 `dc56a2e844fc77a3bedde425e6f446c6`, includes all 4 int8 RKNN models + app + `DEPLOY.md`; on-device latency benchmark pending — see [Known Limitations](#known-limitations)).
+- Metric sources: [`docs/PLAN.md`](docs/PLAN.md) (§3.0 / §3.0b / §3.3), [`docs/p6_release.md`](docs/p6_release.md) (§7), and the full narrative write-up in [`docs/PROJECT_STORY.md`](docs/PROJECT_STORY.md).
 
-| 目录 | 内容 |
+---
+
+## How It Works
+
+Because fighting and harassment happen only occasionally, the app uses a lightweight 4-stage funnel so the small on-device NPU never gets overloaded:
+
+```mermaid
+flowchart LR
+    A["Camera Frame (1080p)"] --> B["1. Detect<br/>YOLO11n (640²)"]
+    B --> C["2. Track & Proximity Trigger<br/>Zero NPU Cost"]
+    C --> D["Sex Voting<br/>New Tracks Only (128²)"]
+    C --> E["3. Fast Screening<br/>Single-Frame ROI (224²)"]
+    E --> F["4. Motion Confirmation<br/>8-Frame Collage (448²)"]
+    F --> G["Event State Machine<br/>Alerts + Snapshots Only"]
+```
+
+1. **Detect & Track** — Runs `det_v2_n` on every frame and assigns stable `track_id`s.
+2. **Proximity Trigger (Zero NPU Cost)** — Only pairs whose centers stay within `k × body length` (or overlap) for `N` frames trigger behavior classification.
+3. **Single-Frame Screening** — Crops the pair's union region (+15% margin) and runs `behavior_cls` (`fight` / `harass` / `none`) for fast response.
+4. **8-Frame Motion Confirmation** — Stacks 8 consecutive pair crops into a 2×4 grid (`448×448`) and feeds it to a standard 2D `yolo11n-cls` model (`behavior_temporal`). This captures motion without 3D convolutions or unsupported NPU operators, lifting anomaly recall from `0.775` to **`0.95`**.
+
+In parallel, `sex_cls` votes once per new track (`male` / `female` / `unknown`) without affecting behavior triggering.
+
+---
+
+## Repository Structure
+
+| Path | Description |
 |---|---|
-| `docs/` | 方案总纲、各阶段调研/训练报告、标注审计、资源清单 |
-| `data/samples/` | 用户给的参考图 |
-| `data/labels/` | 各版本标注结果 jsonl/json（site/sideview/gold19/事件等，历次迭代产物，见下文"数据归位说明"） |
-| `data/labeled/` | VLM + 人工标注最终结果（YOLO 格式） |
-| `data/raw/` | 设备/现场采集原始数据（不入 git，含大文件，见"磁盘占用"） |
-| `data/transfer/` | 训练用打包数据集（yolo_v1/v2_det.tgz 等，不入 git） |
-| `data/cls_behavior_v2/` | 行为分类训练集（session 级重切版本） |
-| `data/videos/`、`data/samples/` | 参考视频/图片 |
-| `scripts/` | 训练/采集/标注/时序原型脚本 |
-| `export/` | 训练权重导出的 ONNX + rknn（`export/rknn/`）+ 导出汇总 |
-| `runs/` | 各模型各版本训练输出（ultralytics 标准结构） |
-| `release/` | 历次发布包（v0.1.0/0.1.1/0.1.2）+ DEPLOY.md + tar 包 |
+| [`release/`](release/) | Versioned deployment packages (`v0.1.0` / `v0.1.1` / `v0.1.2`), `DEPLOY.md`, and share bundle |
+| [`export/`](export/) | Exported ONNX models (`export/*.onnx`), RKNN int8/fp16 binaries (`export/rknn/`), and `export_summary.json` |
+| [`runs/`](runs/) | Training outputs and metrics for each model version (Ultralytics layout) |
+| [`scripts/`](scripts/) | Dataset assembly, training, and 8-frame temporal collage scripts |
+| [`docs/`](docs/) | Architecture plan (`PLAN.md`), 4-day project story (`PROJECT_STORY.md`), phase reports (`p1`–`p12`), and visual assets |
+| `data/samples/` | Reference tank imagery |
+| `data/labels/` | Versioned JSONL/JSON annotations (`site`, `sideview`, `gold19`, event segments) |
+| [`DATA.md`](DATA.md) | Public dataset sources and attribution list (raw public datasets are not redistributed in git) |
 
-## docs 阅读顺序
+<details>
+<summary><strong>Documentation Reading Order (docs/)</strong></summary>
 
-1. **`PLAN.md`** — 总纲：系统架构、数据飞轮、分阶段计划、训练结果汇总（§3.0/3.0b/3.3）、客户标注标准（§3.2）、待定事项
-   （`PROJECT_STORY.md` 是同一时期整理的复盘叙述文档，按时间线记录做了什么/错了什么/怎么修，与 PLAN.md 互补，建议一并读）
-2. `p1_spark_setup.md` — Spark 训练环境搭建 + UDEEP 数据集下载
-3. `p1_roboflow_download.md` — Roboflow 公开数据集（aquatest/kmpgg）下载
-4. `p1b_dedup_vlm.md` — 公开数据集去重 + VLM 抽检 + 提示词迭代
-5. `p1c_v0_train.md` — aquatest 补标 + v0 检测器训练（公开数据域，现场不可用）
-6. `p2a_sideview_frames.md` — 公开侧拍/俯拍打斗视频抽帧 + VLM 预标（sideview_v1）
-7. `p2b_v05_train.md` — v0.5 数据集组装 + 续训（epoch 30 中断，partial 结果）
-8. `p3a_site_labeling.md` — 现场侧拍数据准备与 VLM 预标
-9. `p3b_cls_train.md` — 检测 v1 / 性别分类 / 行为分类三数据集构建
-10. `p4_app_impl.md` — 设备端 app 实现（recamera_pro 仓 crayfish-fight kit app）
-11. `p5_rknn_convert.md` — RKNN 转换（曾阻塞于磁盘空间，已解决过程见文档）
-12. `p6_release.md` — 发布打包全过程（v0.1.0 → v0.1.1 → v0.1.2），含最终包 EVIDENCE
-13. `p7_batch2_labeling.md` — 第二批现场数据 VLM 标注结果分析
-14. `p9_box_audit.md` — 检测训练集 GT 框质量审计
-15. `p10_det_v2.md` — 检测训练集 v2：坏框清理 + 现场重标 + batch2 并入
-16. `p11_temporal_app.md` — 时序行为分类集成进 crayfish-fight app
-17. `p12_folder_tidy.md` — 本次目录整理记录
+1. **[`docs/PLAN.md`](docs/PLAN.md)** — Master plan: system architecture, data flywheel, phased milestones, training results (§3.0 / §3.0b / §3.3), and labeling criteria (§3.2). Read alongside **[`docs/PROJECT_STORY.md`](docs/PROJECT_STORY.md)** for the chronological engineering retrospective.
+2. `docs/p1_spark_setup.md` — Training workstation setup & UDEEP dataset download
+3. `docs/p1_roboflow_download.md` — Roboflow public datasets (`aquatest` / `kmpgg`)
+4. `docs/p1b_dedup_vlm.md` — Deduplication, VLM spot-checks, and prompt iteration
+5. `docs/p1c_v0_train.md` — `v0` detector trained on public data only (domain-gap baseline)
+6. `docs/p2a_sideview_frames.md` — Side-view public fighting video frame extraction & VLM pre-labeling
+7. `docs/p2b_v05_train.md` — `v0.5` dataset assembly and training
+8. `docs/p3a_site_labeling.md` — On-site side-view data preparation and VLM pre-labeling
+9. `docs/p3b_cls_train.md` — Detector `v1`, sex classifier, and behavior classifier dataset builds
+10. `docs/p4_app_impl.md` — On-device app implementation (reCamera Pro kit app)
+11. `docs/p5_rknn_convert.md` — ONNX to RKNN int8 conversion notes
+12. `docs/p6_release.md` — Release packaging (`v0.1.0` → `v0.1.1` → `v0.1.2`) and verification evidence
+13. `docs/p7_batch2_labeling.md` — Second on-site batch VLM labeling analysis
+14. `docs/p9_box_audit.md` — Ground-truth bounding box quality audit
+15. `docs/p10_det_v2.md` — Detector `v2` (bad-box cleanup + site re-labeling + batch 2 + defocus blur)
+16. `docs/p11_temporal_app.md` — Integrating the 8-frame temporal classifier into the device app
+17. `docs/p12_folder_tidy.md` — Repository cleanup notes
 
-之后按需查：
-- `label_audit.md` — 行为正例标签人工审计（213 个正例逐张过）
-- `vlm_prompt_log.md` — VLM 整体框标注提示词迭代记录
-- `RESOURCES.md` — 数据/模型资产总表
+Additional references: `docs/label_audit.md` (manual audit of 213 positive behavior samples), `docs/RESOURCES.md` (data/model inventory), `docs/dataset_survey.md`, `docs/video_sources.md`.
 
-其余（`dataset_survey.md`、`spark_env.md`、`fleet_exec_fix.md`、`fleet_install.md`、`video_sources.md`、`review_pi*.md`）是调研/工具类支撑文档，随查随用。
+</details>
 
-## 数据流水线复现
+---
 
-大致顺序：① 下载公开数据集（`scripts/` 里的下载/去重脚本，对应 `p1_roboflow_download.md`/`p1b_dedup_vlm.md`）→ ② 用 `scripts/build_v1_det.py` 组装检测训练集，`scripts/build_cls_sex.py`/`build_cls_behavior.py` 组装分类训练集 → ③ 训练在 vast.ai 4090 上跑（`scripts/vast_train_det.sh`），检测/分类分别对应 `p1c_v0_train.md`/`p10_det_v2.md`（检测）与 `p3b_cls_train.md`（分类）→ ④ 时序行为模型走 `scripts/temporal_proto.py`（8 帧 ROI 拼图方案，对应 PLAN §3.3）→ ⑤ 权重导出 ONNX（`export/`）→ RKNN int8（`export/rknn/`，转换环境与坑见 `p5_rknn_convert.md`）→ ⑥ 打包发布（`p6_release.md`）。VLM 标注全程跑在 Spark（`~/crayfish-fight/`，Qwen3.5-35B-A3B-FP8 vLLM 服务，`http://spark:8000/v1`），标注脚本与 prompt 版本见 `vlm_prompt_log.md`。
+## Reproducing the Training Pipeline
 
-数据归位说明：本次整理把 `data/` 根目录下散落的 `site_batch2*.jsonl`、`site_full*.jsonl`、`sideview_v6.jsonl`、`gold19_*.jsonl`、`*_events.json`、`v8_newpos_sample.json` 统一移入 `data/labels/`；`docs/` 内文档保留原始相对路径引用不改（文档是历史记录），实际文件位置以 `data/labels/` 为准。
+1. **Obtain datasets**: Download public datasets listed in [`DATA.md`](DATA.md) (see `docs/p1_roboflow_download.md` and `docs/p1b_dedup_vlm.md` for deduplication).
+2. **Assemble training sets**: Build detection data with `scripts/build_v1_det.py` and classification data with `scripts/build_cls_sex.py` / `scripts/build_cls_behavior.py`.
+3. **Train models**: Run detection and classification training (`scripts/vast_train_det.sh`, see `docs/p10_det_v2.md` and `docs/p3b_cls_train.md`).
+4. **Build temporal model**: Generate 8-frame ROI collages with `scripts/temporal_proto.py` (see `docs/PLAN.md` §3.3).
+5. **Export & convert**: Export weights to ONNX (`export/`) and convert to RKNN int8 (`export/rknn/`, see `docs/p5_rknn_convert.md`).
+6. **Package**: Bundle models and app code into a deployment archive (see `docs/p6_release.md`).
 
-## 磁盘占用与可清理项
+> Note: Annotations previously in `data/` root (`site_batch2*.jsonl`, `site_full*.jsonl`, `sideview_v6.jsonl`, `gold19_*.jsonl`, `*_events.json`) were consolidated into `data/labels/`. Historical reports under `docs/` keep their original relative paths.
 
-| 目录/文件 | 大小 | 说明 |
-|---|---|---|
-| `data/raw/` | 5.2G | 现场/设备采集原始数据，含 `site_1080.tgz`（945M） |
-| `data/transfer/` | 3.9G | 训练打包集，含 `yolo_v2_det.tgz`（1.7G）、`yolo_v1_det.tgz`（1.6G）——**可删/可归档 Spark**（训练集可从 `data/labels/` + 脚本重新组装） |
-| `data/cls_behavior_v2/` | 468M | 行为分类训练集（session 级重切） |
-| `runs/` | 232M | 各版本训练产物（含大量 checkpoint），非最终权重的中间 epoch 可清 |
-| `export/` | 146M | ONNX + rknn 导出产物，体积小，建议保留 |
-| `release/` | 260M | 三个历史发布包（v0.1.0 完整含 extras 53M、v0.1.1 53M、v0.1.2 59M），**旧版 v0.1.0/v0.1.1 目录及其 extras 包可归档 Spark**，仅保留最终 `v0.1.2` 与其 core 包 |
-| `data/raw/site_1080.tgz`（945M）、`data/transfer/yolo_v1_det.tgz`（1.6G）、`data/transfer/yolo_v2_det.tgz`（1.7G） | — | 单文件 >500MB，**标注为可删/可归档 Spark**：均为可从标注 jsonl + 原始现场图/公开数据重新打包的中间产物 |
+---
 
-以上均为**列清单，未删除任何文件**，是否清理/归档待确认。
+## Known Limitations
 
-## 遗留事项
+1. **On-device 448² latency not yet benchmarked**: `behavior_temporal` uses a `448×448` input with `temporal_budget=1` (constant max 1 inference/frame), but real-device per-frame latency on reCamera Pro still needs to be measured on live video (`docs/p6_release.md`).
+2. **Limited distinct `fight` events**: Training data contains ~7–10 independent `fight` events; more diverse on-site combat footage is needed to improve generalization.
+3. **`fight` vs. `harass` fine-grained overlap**: The temporal model achieves `0.95` recall / `0.905` precision for combined abnormal interaction (`fight ∪ harass` vs. `none`), but `fight` and `harass` still mix with each other. Production alerts should treat them as a unified abnormal-behavior alert until more site data is collected.
 
-1. **设备端 448² 时延未实测**：`behavior_temporal` 输入 448²，`temporal_budget` 等参数默认值下的真机单帧时延尚未在 reCamera Pro 上跑通（设备此前处于离线状态，见 `p6_release.md` 下一步）。
-2. **现场补录不同个体打斗**：`fight` 类独立事件数不足（历次训练仅 7 个左右独立事件），单帧/时序模型的 fight 细分泛化仍弱，需要现场补录更多形态差异明显的对攻事件。
-3. **fight/harass 细分**：时序模型异常二分类（fight+harass 合并）表现良好（recall 0.95/precision 0.90），但两类互混本质未解决，当前部署按合并异常口径报警，不单独依赖细类标签分级。
+---
 
-## 分享轻量包
+## License & Attribution
 
-`release/crayfish-share-20260826.zip` — 面向同事的精简分享包，内容：`README.md`（本文件）+ `docs/` 下全部 `.md` 文档 + `docs/vis/` 每类代表图（≤20 张）+ `release/crayfish-fight-v0.1.2-core.tar.gz`（部署核心包）。不含大体积训练数据/中间产物，完整数据见上文各目录。
+- **Code & Documentation**: Licensed under [Apache-2.0](LICENSE).
+- **Model Weights & On-Site Imagery** (`runs/`, `export/`, `release/`, `data/samples/`, `data/labels/`, `docs/story_assets/`): Provided under **CC BY-NC 4.0** (Attribution-NonCommercial); see [`NOTICE-WEIGHTS.md`](NOTICE-WEIGHTS.md) for commercial licensing inquiries and [`DATA.md`](DATA.md) for public dataset attributions.
